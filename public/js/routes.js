@@ -26,6 +26,7 @@ export default [
     {
         hash: "addOpinion",
         target: "router-view",
+        // Zobrazí formulár na pridanie názoru a napojí naň obsluhu odoslania.
         getTemplate: (targetElm) => {
             document.getElementById(targetElm).innerHTML =
                 document.getElementById("template-addOpinion").innerHTML;
@@ -35,6 +36,7 @@ export default [
     {
         hash: "opinions",
         target: "router-view",
+        // Zobrazí zoznam názorov uložených v prehliadači.
         getTemplate: (targetElm) => {
             new OpinionsHandlerMustache(null, targetElm, "template-opinions").init();
         }
@@ -71,12 +73,78 @@ const articlesPerPage = 20;
 const commentsPerPage = 10;
 let onlyMyArticles = true;
 let sortArticlesNewestFirst = true;
+let filterTag = "";
+let filterAuthor = "";
+let articlesRequestId = 0; // aby pomalá staršia odpoveď neprepísala novšiu
 
 
+// Z HTML obsahu článku urobí krátku textovú ukážku (bez značiek a obrázkov).
+function makeExcerpt(html, maxLength = 200) {
+    const spaced = String(html || "").replace(/<\/(p|div|h[1-6]|li|tr|blockquote)>|<br\s*\/?>/gi, "$& ");
+    const doc = new DOMParser().parseFromString(spaced, "text/html");
+    doc.querySelectorAll("script, style, figcaption").forEach(elm => elm.remove());
+    const text = doc.body.textContent.replace(/\s+/g, " ").trim();
+
+    if (text.length <= maxLength) return text;
+
+    const cut = text.slice(0, maxLength + 1);
+    const lastSpace = cut.lastIndexOf(" ");
+    return cut.slice(0, lastSpace > 0 ? lastSpace : maxLength).replace(/[\s.,;:!?–-]+$/, "") + "…";
+}
+
+// porovnávanie bez ohľadu na veľkosť písmen a diakritiku
+function normalizeText(value) {
+    return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+}
+
+// Stiahne údaje z adresy a vráti ich ako objekt, pri chybe servera vyhodí výnimku.
+async function getJson(url) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Chyba ${response.status}: ${response.statusText}`);
+    return response.json();
+}
+
+// Server nevie hľadať podľa autora, preto načítame všetky články a filtrujeme v prehliadači.
+async function findFilteredArticles() {
+    let all = [];
+    let total = 0;
+    do {
+        const tag = onlyMyArticles ? `tag=${BLOG_TAG}&` : "";
+        const page = await getJson(`${urlBase}/article?${tag}offset=${all.length}&max=100`);
+        total = Number(page.meta.totalCount) || 0;
+        if (page.articles.length === 0) break;
+        all = all.concat(page.articles);
+    } while (all.length < total);
+
+    const wantedAuthor = normalizeText(filterAuthor);
+    if (wantedAuthor) {
+        all = all.filter(article => normalizeText(article.author) === wantedAuthor);
+    }
+
+    const wantedTag = normalizeText(filterTag);
+    if (wantedTag) {
+        // kľúčové slová sú v detaile článku, sťahujeme ich po 10 naraz
+        const matching = [];
+        for (let i = 0; i < all.length; i += 10) {
+            const batch = await Promise.all(all.slice(i, i + 10).map(async article => {
+                const detail = await getJson(`${urlBase}/article/${article.id}`).catch(() => null);
+                const found = (detail?.tags || []).some(t => t !== BLOG_TAG && normalizeText(t) === wantedTag);
+                return found ? article : null;
+            }));
+            matching.push(...batch.filter(Boolean));
+        }
+        all = matching;
+    }
+
+    return all; // od najstaršieho po najnovší
+}
+
+// Zobrazí stránkovaný zoznam článkov podľa zvoleného zoradenia a filtrov.
 function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) {
     const logicalOffset = Number(offsetFromHash) || 0;
     const knownTotal = Number(totalCountFromHash) || 0;
 
+    // Nastaví text a ikonu tlačidla podľa aktuálneho zoradenia článkov.
     function updateSortButtonText() {
         const btnSort = document.getElementById("btnSortArticles");
         if (btnSort) {
@@ -86,19 +154,8 @@ function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) 
         }
     }
 
+    // Napojí udalosti na tlačidlo zoradenia a na prvky filtra.
     function bindControls() {
-        const chkOnlyMine = document.getElementById("chkOnlyMyArticles");
-        if (chkOnlyMine) {
-            chkOnlyMine.onchange = () => {
-                onlyMyArticles = chkOnlyMine.checked;
-                if (window.location.hash === "#articles") {
-                    fetchAndDisplayArticles(targetElm, 0, 0);
-                } else {
-                    window.location.hash = "#articles";
-                }
-            };
-        }
-
         const btnSort = document.getElementById("btnSortArticles");
         if (btnSort) {
             updateSortButtonText();
@@ -111,8 +168,89 @@ function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) 
                 }
             };
         }
+
+        const filterForm = document.getElementById("articleFilterForm");
+        if (filterForm) {
+            const chkOnlyMine = document.getElementById("chkOnlyMyArticles");
+            const tagInput = document.getElementById("filterTag");
+            const authorInput = document.getElementById("filterAuthor");
+
+            let typingTimer;
+            // Prečíta hodnoty z filtra a nanovo načíta zoznam článkov.
+            const applyFilter = () => {
+                clearTimeout(typingTimer);
+                if (!filterForm.isConnected) return; // používateľ medzitým odišiel zo stránky
+                onlyMyArticles = chkOnlyMine.checked;
+                filterTag = tagInput.value.trim();
+                filterAuthor = authorInput.value.trim();
+                showLoading();
+                if (window.location.hash === "#articles") {
+                    fetchAndDisplayArticles(targetElm, 0, 0);
+                } else {
+                    window.location.hash = "#articles";
+                }
+            };
+
+            // filtruje sa samo: prepínač hneď, textové polia krátko po dopísaní
+            chkOnlyMine.onchange = applyFilter;
+            tagInput.oninput = authorInput.oninput = () => {
+                clearTimeout(typingTimer);
+                typingTimer = setTimeout(applyFilter, 500);
+            };
+            filterForm.onsubmit = (event) => {
+                event.preventDefault();
+                applyFilter();
+            };
+            document.getElementById("btnClearFilter").onclick = () => {
+                chkOnlyMine.checked = true;
+                tagInput.value = "";
+                authorInput.value = "";
+                applyFilter();
+            };
+        }
     }
 
+    const requestId = ++articlesRequestId;
+    const isOutdated = () => requestId !== articlesRequestId || !window.location.hash.startsWith("#articles");
+
+    // Vráti aktuálne nastavenie filtra pre šablónu vrátane počtu aktívnych filtrov.
+    function filterView() {
+        return {
+            onlyMyArticles,
+            filterTag,
+            filterAuthor,
+            activeFilters: [filterTag, filterAuthor, !onlyMyArticles].filter(Boolean).length
+        };
+    }
+
+    // karta s kolieskom; ak je už hlavička s filtrom na stránke, ostane otvorená
+    function showLoading() {
+        const card = `
+            <div class="card border-potkan shadow-sm bg-white bg-opacity-75 my-3">
+                <div class="card-body text-center py-4" role="status">
+                    <div class="spinner-border text-potkan mb-2" aria-hidden="true"></div>
+                    <p class="mb-0 text-potkan fw-semibold">Filtrujem články…</p>
+                </div>
+            </div>`;
+        const target = document.getElementById(targetElm);
+        const form = document.getElementById("articleFilterForm");
+
+        if (form && target.contains(form)) {
+            const column = form.closest(".col-12");
+            while (column.children.length > 1) column.lastElementChild.remove();
+            column.insertAdjacentHTML("beforeend", card);
+        } else {
+            target.innerHTML = `
+                <div class="row justify-content-center">
+                    <div class="col-12 col-md-10 col-lg-8 bg-light text-dark bg-opacity-75 px-4 py-2 rounded">
+                        <h2 class="mt-2 mb-3">Články</h2>
+                        ${card}
+                    </div>
+                </div>`;
+        }
+    }
+
+    // Zobrazí chybové hlásenie namiesto zoznamu článkov.
     function showError(msg) {
         document.getElementById(targetElm).innerHTML =
             Mustache.render(
@@ -121,6 +259,52 @@ function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) 
             );
     }
 
+    // doplní stránkovanie a ukážky a vykreslí zoznam
+    function renderArticles(data, actualTotal) {
+        Object.assign(data, filterView());
+        data.hasPrevious = logicalOffset > 0;
+        data.hasNext = logicalOffset + articlesPerPage < actualTotal;
+        data.previousLink = `#articles/${Math.max(0, logicalOffset - articlesPerPage)}/${actualTotal}`;
+        data.nextLink = `#articles/${logicalOffset + articlesPerPage}/${actualTotal}`;
+
+        const excerpts = data.articles.map(article =>
+            getJson(`${urlBase}/article/${article.id}`)
+                .then(detail => article.excerpt = makeExcerpt(detail.content))
+                .catch(() => article.excerpt = "Obsah článku sa nepodarilo načítať.")
+        );
+
+        Promise.all(excerpts).then(() => {
+            if (isOutdated()) return;
+            showList(data);
+            bindControls();
+        });
+    }
+
+    // Vykreslí zoznam článkov tak, aby otvorená ponuka filtra ostala zachovaná.
+    function showList(data) {
+        const target = document.getElementById(targetElm);
+        const html = Mustache.render(document.getElementById("template-articles").innerHTML, data);
+        const oldForm = document.getElementById("articleFilterForm");
+
+        if (!oldForm || !target.contains(oldForm)) {
+            target.innerHTML = html;
+            return;
+        }
+
+        // hlavička s filtrom ostáva, vymení sa iba všetko pod ňou
+        const fresh = document.createElement("div");
+        fresh.innerHTML = html;
+        const column = oldForm.closest(".col-12");
+        const freshColumn = fresh.querySelector("#articleFilterForm").closest(".col-12");
+
+        while (column.children.length > 1) column.lastElementChild.remove();
+        column.append(...Array.from(freshColumn.children).slice(1));
+
+        const button = document.getElementById("btnFilterArticles");
+        button.innerHTML = fresh.querySelector("#btnFilterArticles").innerHTML;
+    }
+
+    // Stiahne zo servera jednu stránku článkov.
     function fetchArticlesPage(total) {
         // Server vracia články od najstaršieho po najnovší.
         // Ak chceme "Najnovšie najprv" (sortArticlesNewestFirst === true), berieme ich od konca zoznamu (rovnako ako pri komentároch).
@@ -155,55 +339,28 @@ function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) 
                     detailLink: `#article/${article.id}/${logicalOffset}/${actualTotal}`
                 }));
 
-                responseJSON.onlyMyArticles = onlyMyArticles;
-                responseJSON.hasPrevious = logicalOffset > 0;
-                responseJSON.hasNext = logicalOffset + articlesPerPage < actualTotal;
-                responseJSON.previousLink = `#articles/${Math.max(0, logicalOffset - articlesPerPage)}/${actualTotal}`;
-                responseJSON.nextLink = `#articles/${logicalOffset + articlesPerPage}/${actualTotal}`;
-
-                const articles = responseJSON.articles;
-
-                if (articles.length === 0) {
-                    document.getElementById(targetElm).innerHTML =
-                        Mustache.render(
-                            document.getElementById("template-articles").innerHTML,
-                            responseJSON
-                        );
-                    bindControls();
-                    return;
-                }
-
-                let loadedCount = 0;
-
-                articles.forEach((article) => {
-                    const detailAjax = new XMLHttpRequest();
-                    detailAjax.addEventListener("load", function () {
-                        if (this.status == 200) {
-                            const detailJSON = JSON.parse(this.responseText);
-                            article.content = detailJSON.content;
-                        } else {
-                            article.content = "<em>Obsah článku sa nepodarilo načítať.</em>";
-                        }
-
-                        loadedCount++;
-                        if (loadedCount === articles.length) {
-                            document.getElementById(targetElm).innerHTML =
-                                Mustache.render(
-                                    document.getElementById("template-articles").innerHTML,
-                                    responseJSON
-                                );
-                            bindControls();
-                        }
-                    });
-                    detailAjax.open("GET", `${urlBase}/article/${article.id}`, true);
-                    detailAjax.send();
-                });
+                renderArticles(responseJSON, actualTotal);
             } else {
                 showError(this.responseText);
             }
         });
         ajax.open("GET", url, true);
         ajax.send();
+    }
+
+    if (filterTag || filterAuthor) {
+        showLoading();
+        findFilteredArticles()
+            .then(found => {
+                if (isOutdated()) return;
+                if (sortArticlesNewestFirst) found.reverse();
+                const articles = found
+                    .slice(logicalOffset, logicalOffset + articlesPerPage)
+                    .map(article => ({ ...article, detailLink: `#article/${article.id}/${logicalOffset}/${found.length}` }));
+                renderArticles({ articles }, found.length);
+            })
+            .catch(error => { if (!isOutdated()) showError(error.message); });
+        return;
     }
 
     // Pri "Najnovšie najprv" si najprv vždy zistíme aktuálny totalCount (počet v URL môže byť zastaraný)
@@ -225,6 +382,7 @@ function fetchAndDisplayArticles(targetElm, offsetFromHash, totalCountFromHash) 
     }
 }
 
+// Ku každému článku doplní odkaz na jeho detail.
 function addArtDetailLink2ResponseJson(responseJSON){
   responseJSON.articles = responseJSON.articles.map(
     article =>(
@@ -236,6 +394,7 @@ function addArtDetailLink2ResponseJson(responseJSON){
   );
 } 
 
+// Zobrazí detail článku aj s komentármi.
 function fetchAndDisplayArticleDetail(targetElm, artIdFromHash, offsetFromHash, totalCountFromHash, commentOffsetFromHash, commentTotalCountFromHash) {
     fetchAndProcessArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromHash, false, commentOffsetFromHash, commentTotalCountFromHash);
 }   
@@ -258,6 +417,7 @@ function fetchAndDisplayArticleDetail(targetElm, artIdFromHash, offsetFromHash, 
 function fetchAndProcessArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromHash, forEdit, commentOffsetFromHash, commentTotalCountFromHash) {
     const url = `${urlBase}/article/${artIdFromHash}`;
 
+    // Spracuje odpoveď servera a zobrazí článok alebo formulár na jeho úpravu.
     function reqListener() {
         console.log(this.responseText);
         if (this.status == 200) {
@@ -312,10 +472,12 @@ function fetchAndProcessArticle(targetElm, artIdFromHash, offsetFromHash, totalC
 
 let commentsNewestFirst = false;
 
+// Stiahne a zobrazí jednu stránku komentárov k článku.
 function loadComments(commentsElm, artId, artOffset, artTotalCount, commentOffsetFromHash, commentTotalCountFromHash) {
     const logicalOffset = Number(commentOffsetFromHash) || 0;
     const knownTotal = Number(commentTotalCountFromHash) || 0;
 
+    // Zobrazí chybové hlásenie namiesto komentárov.
     function showError(msg) {
         document.getElementById(commentsElm).innerHTML =
             Mustache.render(
@@ -324,6 +486,7 @@ function loadComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
             );
     }
 
+    // Stiahne zo servera zvolenú stránku komentárov a vykreslí ju.
     function fetchCommentsPage(total) {
         let serverOffset = logicalOffset;
         let fetchMax = commentsPerPage;
@@ -397,6 +560,7 @@ function loadComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
     }
 }
 
+// Napojí tlačidlá a formulár komentárov a načíta komentáre.
 function initComments(commentsElm, artId, artOffset, artTotalCount, commentOffsetFromHash, commentTotalCountFromHash) {
     const safeArtOffset = artOffset ?? 0;
     const safeArtTotal = artTotalCount ?? 0;
@@ -406,6 +570,7 @@ function initComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
     const btCancelComment = document.getElementById("btCancelComment");
     const btSortComments = document.getElementById("btSortComments");
 
+    // Nastaví text a ikonu tlačidla podľa zoradenia komentárov.
     function updateSortButtonUI() {
         if (!btSortComments) return;
         if (commentsNewestFirst) {
@@ -445,6 +610,7 @@ function initComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
         fillAuthorFields();
     };
 
+    // Skontroluje nový komentár a odošle ho na server.
     commentForm.onsubmit = (event) => {
         event.preventDefault();
 
@@ -462,6 +628,7 @@ function initComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
             commentData.author = "Anonymous";
         }
 
+        // Po odpovedi servera obnoví komentáre alebo ohlási chybu.
         function reqListener() {
             if (this.status === 200 || this.status === 201) {
                 btCancelComment.onclick(); // zatvorí a vyčistí formulár
@@ -487,11 +654,13 @@ function initComments(commentsElm, artId, artOffset, artTotalCount, commentOffse
     loadComments(commentsElm, artId, safeArtOffset, safeArtTotal, commentOffsetFromHash, commentTotalCountFromHash);
 }
 
+// Zobrazí formulár na úpravu existujúceho článku.
 function editArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromHash) {
     fetchAndProcessArticle(...arguments,true);
 }     
 
 
+// Zobrazí prázdny formulár na pridanie nového článku.
 function insertArticle(targetElm) {
     const data = {
         formTitle: "Add article",
@@ -512,6 +681,7 @@ function insertArticle(targetElm) {
 }
 
 
+// Po potvrdení vymaže článok zo servera.
 function deleteArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromHash) {
     const url = `${urlBase}/article/${artIdFromHash}`;
 
@@ -520,6 +690,7 @@ function deleteArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromH
         return;
     }
 
+    // Po odpovedi servera sa vráti na zoznam článkov alebo ohlási chybu.
     function reqListener() {
         if (this.status === 200 || this.status === 204) {
             window.alert("Článok bol úspešne vymazaný.");
@@ -548,6 +719,7 @@ function deleteArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromH
     ajax.send();
 }
 
+// Zobrazí kalkulačku klietky a napojí jej ovládacie prvky.
 function renderCageCalculator(targetElm) {
     document.getElementById(targetElm).innerHTML =
         document.getElementById("template-cage-calculator").innerHTML;
@@ -560,11 +732,13 @@ function renderCageCalculator(targetElm) {
     const widthInput = document.getElementById("cageWidth");
     const heightInput = document.getElementById("cageHeight");
 
+    // Vráti zvolenú jednotku rozmerov (cm alebo palce).
     function getSelectedUnit() {
         const checked = document.querySelector('input[name="cageUnit"]:checked');
         return checked ? checked.value : "cm";
     }
 
+    // Vypočíta objem klietky a zobrazí, koľko potkanov sa do nej zmestí.
     function calculateAndRender() {
         const length = parseInt(lengthInput.value, 10);
         const width = parseInt(widthInput.value, 10);

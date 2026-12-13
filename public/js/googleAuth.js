@@ -14,6 +14,7 @@ export function getUserEmail() {
 
 const AVATARS_STORAGE_KEY = "potkaniSvetAvatars";
 
+// Uloží profilovku používateľa do localStorage pod jeho menom.
 function saveUserAvatar(user) {
     if (!user || !user.displayName || !user.photoURL) return;
     try {
@@ -60,6 +61,7 @@ export function fillAuthorFields() {
     }
 }
 
+// Aktualizuje menu podľa toho, či je používateľ prihlásený.
 function updateMenu() {
     const loginBtn = document.getElementById("btn-login");
     const userBox = document.getElementById("auth-user");
