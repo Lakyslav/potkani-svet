@@ -59,7 +59,7 @@ export default class OpinionsHandler {
         };
 
         this.opinions.push(newOpinion);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.opinions));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.opinions));    
 
         if (this.opinionsElm) {
             this.opinionsElm.innerHTML += this.opinion2html(newOpinion);

@@ -168,7 +168,7 @@ textarea:required:invalid:not(:placeholder-shown) {
 
 #navbarNavDropdown .nav-link {
     display: inline-block;
-    transition: transform 0.2s ease, color 0.2s ease;
+    transition: transform 0.2s ease, color 0.2s ease;    
     transform-origin: center;
 }
 

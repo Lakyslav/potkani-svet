@@ -531,7 +531,7 @@ function deleteArticle(targetElm, artIdFromHash, offsetFromHash, totalCountFromH
                     document.getElementById("template-articles-error").innerHTML,
                     errMsgObj
                 );
-        }
+        }    
     }
 
     const ajax = new XMLHttpRequest();

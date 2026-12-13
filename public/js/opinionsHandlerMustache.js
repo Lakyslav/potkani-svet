@@ -12,7 +12,7 @@ export default class OpinionsHandlerMustache extends OpinionsHandler {
 
     init() {
         super.init();
-        this.bindSortButton();
+        this.bindSortButton();    
     }
 
     bindSortButton() {

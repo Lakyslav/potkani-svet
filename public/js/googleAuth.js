@@ -63,7 +63,7 @@ export function fillAuthorFields() {
 function updateMenu() {
     const loginBtn = document.getElementById("btn-login");
     const userBox = document.getElementById("auth-user");
-    const nameElm = document.getElementById("auth-name");
+    const nameElm = document.getElementById("auth-name");   
     const avatarElm = document.getElementById("auth-avatar");
     if (!loginBtn || !userBox || !nameElm) return;
 

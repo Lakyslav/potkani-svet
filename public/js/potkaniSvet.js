@@ -16,7 +16,7 @@ function updateActiveLink() {
         } else {
             link.removeAttribute("aria-current");
         }
-    });
+    });    
 }
 
 window.addEventListener("hashchange", () => {
